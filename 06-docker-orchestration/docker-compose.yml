@@ -1,0 +1,148 @@
+# Multi-Service Docker Compose with Health Checks and Cross-Network Communication
+#
+# Three services with isolated databases, connected via shared networks
+# for inter-service HTTP calls. External reverse proxy handles SSL.
+
+services:
+  # ============ APPLICATION ============
+  app:
+    build: .
+    container_name: app
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    environment:
+      - TZ=Europe/London
+      - NODE_ENV=production
+      - DATABASE_URL=postgresql://app:${POSTGRES_PASSWORD}@app-db:5432/app
+      - AGENT_MGR_URL=${AGENT_MGR_URL:-http://agent-mgr:3100}
+      - AGENT_MGR_KEY=${AGENT_MGR_KEY}
+    volumes:
+      # Read-only credential mount — directory mount (not file) to handle
+      # inode changes when credentials are refreshed by an external process
+      - ${HOME}/.credentials:/root/.credentials:ro
+    networks:
+      - default
+      - nginx-proxy
+      - agent-mgr
+    depends_on:
+      app-db:
+        condition: service_healthy
+
+  app-db:
+    image: postgres:16-alpine
+    container_name: app-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=app
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=app
+    volumes:
+      - app-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ============ AGENT MANAGER ============
+  agent-mgr:
+    build:
+      context: ../agent-manager
+    container_name: agent-mgr
+    privileged: true
+    pid: host
+    ports:
+      - "3200:3100"    # Host 3200 → Container 3100
+    environment:
+      DATABASE_URL: postgres://agent:${AGENT_DB_PASSWORD:-agent}@agent-db:5432/agent
+      PORT: "3100"
+    volumes:
+      - agent-data:/data
+      - /var/run/docker.sock:/var/run/docker.sock    # Container management
+      - /usr/bin/docker:/usr/bin/docker:ro
+    depends_on:
+      agent-db:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - default
+      - nginx-proxy
+      - dashboard
+
+  agent-db:
+    image: postgres:17-alpine
+    container_name: agent-db
+    environment:
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: ${AGENT_DB_PASSWORD:-agent}
+      POSTGRES_DB: agent
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent -d agent"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    ports:
+      - "5434:5432"    # Unique host port to avoid conflicts
+    volumes:
+      - agent-db-data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  # ============ DASHBOARD ============
+  dashboard:
+    build:
+      context: ../dashboard
+    container_name: dashboard
+    restart: unless-stopped
+    ports:
+      - "4000:5000"    # Host 4000 → Container 5000
+    environment:
+      - DATABASE_URL=postgresql://dashboard:${DASH_DB_PASSWORD}@dash-db:5432/dashboard
+      - AGENT_MGR_URL=http://agent-mgr:3100
+    networks:
+      - default
+      - dashboard
+      # Also joins app's network so app can reach it at http://dashboard:5000
+      - app-network
+    depends_on:
+      dash-db:
+        condition: service_healthy
+
+  dash-db:
+    image: postgres:16-alpine
+    container_name: dash-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=dashboard
+      - POSTGRES_PASSWORD=${DASH_DB_PASSWORD}
+      - POSTGRES_DB=dashboard
+    volumes:
+      - dash-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dashboard"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "5433:5432"
+    networks:
+      - dashboard
+
+# ============ NETWORKS ============
+networks:
+  app-network:
+    name: app_default
+  dashboard:
+    name: dashboard_default
+  agent-mgr:
+    name: agent-mgr_default
+  nginx-proxy:
+    external: true
+    name: nginx-proxy_default
+
+# ============ VOLUMES ============
+volumes:
+  app-db-data:
+  agent-db-data:
+  agent-data:
+  dash-db-data:
